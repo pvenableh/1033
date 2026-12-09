@@ -326,6 +326,7 @@ export default defineEventHandler(async (event) => {
 				...buildTemplateData(template, announcementData, person, unitData),
 				board,
 				president,
+				year: new Date().getFullYear(),
 			};
 
 			return {
