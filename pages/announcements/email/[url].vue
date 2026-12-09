@@ -53,43 +53,30 @@
 					<div class="w-full flex flex-row flex-wrap items-start signature">
 						<p class="w-full font-bold greeting">{{ email.closing }}</p>
 
+						<!-- The president's letter template signs as whoever was president when it was sent;
+						     with no president on that board it falls back to the board signature. -->
 						<p
-							v-if="email.sendgrid_template_id === 'd-5ae6a4c8bc8b4743969c23c0dca559f9'"
+							v-if="email.sendgrid_template_id === 'd-5ae6a4c8bc8b4743969c23c0dca559f9' && president"
 							class="w-full font-bold greeting mb-0">
-							Camila Hoffman
-							<span class="icon" style="font-size: 12px; margin-left: 2px; display: inline-block">✨</span>
+							{{ president.name }}
+							<span
+								v-if="president.icon"
+								class="icon"
+								style="font-size: 12px; margin-left: 2px; display: inline-block">
+								{{ president.icon }}
+							</span>
 							<span class="title tracking-wider" style="display: block; font-size: 7px; line-height: 12px">
 								President
 							</span>
 						</p>
 						<p v-else class="w-full font-bold greeting">Lenox Plaza Association Board of Directors ☀️</p>
 					</div>
-					<div class="w-full flex flex-row flex-wrap items-start board-signature">
+					<div v-if="board.length" class="w-full flex flex-row flex-wrap items-start board-signature">
 						<h5 class="text-[9px] uppercase tracking-wide w-full mt-2 font-bold opacity-50">Board of Directors:</h5>
-						<p class="tracking-wide font-bold uppercase w-full sm:w-1/2">
-							Camila Hoffman
-							<span class="icon">✨</span>
-							<span class="title">President</span>
-						</p>
-						<p class="tracking-wide font-bold uppercase w-full sm:w-1/2">
-							Alejandro Salinas
-							<span class="icon">🏍</span>
-							<span class="title">Vice-President</span>
-						</p>
-						<p class="tracking-wide font-bold uppercase w-full sm:w-1/2">
-							Peter Wyatt
-							<span class="icon peter">🕶</span>
-							<span class="title">Secretary</span>
-						</p>
-						<p class="tracking-wide font-bold uppercase w-full sm:w-1/2">
-							Nenad Rakita
-							<span class="icon">🏊‍♂️</span>
-							<span class="title">Treasurer</span>
-						</p>
-						<p class="tracking-wide font-bold uppercase w-full sm:w-1/2">
-							Nidia Cortes
-							<span class="icon">🪴</span>
-							<span class="title">Board Member</span>
+						<p v-for="member in board" :key="member.id" class="tracking-wide font-bold uppercase w-full sm:w-1/2">
+							{{ member.name }}
+							<span v-if="member.icon" class="icon">{{ member.icon }}</span>
+							<span class="title">{{ member.title }}</span>
 						</p>
 					</div>
 				</div>
@@ -136,6 +123,58 @@ const {data: email} = await useAsyncData(`announcement-${params.url}`, async () 
 	});
 	return results?.[0] || null;
 });
+
+// Every published or archived board seat, fetched alongside the announcement (not after it).
+// The list is small, so the seats in office on the send date are picked here rather than in a
+// second, date-filtered request that would have to wait for the announcement.
+const {data: boardSeats} = await useAsyncData('announcement-board-members', () =>
+	$fetch('/api/directus/items', {
+		method: 'POST',
+		body: {
+			collection: 'board_member',
+			operation: 'list',
+			query: {
+				filter: {status: {_in: ['published', 'archived']}},
+				fields: ['id', 'status', 'sort', 'title', 'icon', 'year', 'start', 'finish', 'person.first_name', 'person.last_name'],
+				sort: ['sort'],
+				limit: -1,
+			},
+		},
+	}).catch(() => [])
+);
+
+const OFFICER_RANK = {President: 0, 'Vice President': 1, Secretary: 2, Treasurer: 3};
+
+// Dates compare as YYYY-MM-DD strings; start/finish are date-only fields in Directus.
+const asOf = computed(() => (email.value?.date_sent || email.value?.date_created || new Date().toISOString()).slice(0, 10));
+
+// The board in office when this announcement went out: officers in rank order, then members.
+// An unsent draft previews against today's board. Outgoing terms can run past the day the new
+// board is seated, so when two boards overlap only the newest one (by its `year`) is shown. If no
+// seat covers the date (a gap between terms), fall back to the published board.
+const board = computed(() => {
+	const seats = boardSeats.value || [];
+	const inOffice = (s) => (!s.start || s.start <= asOf.value) && (!s.finish || s.finish >= asOf.value);
+	const cohort = (s) => s.year || s.start?.slice(0, 4) || '';
+	let picked = seats.filter(inOffice);
+	if (!picked.length) picked = seats.filter((s) => s.status === 'published');
+	const newest = picked.reduce((max, s) => (cohort(s) > max ? cohort(s) : max), '');
+	picked = picked.filter((s) => cohort(s) === newest);
+
+	return picked
+		.map((s) => ({
+			id: s.id,
+			name: [s.person?.first_name, s.person?.last_name].map((n) => n?.trim()).filter(Boolean).join(' '),
+			title: s.title || 'Board Member',
+			icon: s.icon?.trim() || '',
+			rank: OFFICER_RANK[s.title] ?? 99,
+			sort: s.sort ?? 0,
+		}))
+		.filter((m) => m.name)
+		.sort((a, b) => a.rank - b.rank || a.sort - b.sort);
+});
+
+const president = computed(() => board.value.find((m) => m.title === 'President') || null);
 // Even though `email.value` might be initially undefined,
 // `useSeoMeta` will update reactively once `email.value` is ready.
 useSeoMeta({
