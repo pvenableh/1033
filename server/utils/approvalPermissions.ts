@@ -42,7 +42,7 @@ export async function canApprove(
 /**
  * Check if user is an active board member
  */
-async function checkBoardMembership(session: any): Promise<boolean> {
+export async function checkBoardMembership(session: any): Promise<boolean> {
   const personId = session.user.person_id;
   if (!personId) {
     return false;

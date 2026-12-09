@@ -33,8 +33,9 @@
 				<div class="w-full mb-8 email__content">
 					<p
 						v-if="
-							email.sendgrid_template_id !== 'd-272f3a32855b4c73aa557f88cbf0aec5' ||
-							'd-493fe8a32f8140a8af63fdbda70af7b0'
+							!['d-272f3a32855b4c73aa557f88cbf0aec5', 'd-493fe8a32f8140a8af63fdbda70af7b0'].includes(
+								email.sendgrid_template_id
+							)
 						">
 						{{ email.greeting }}
 					</p>
@@ -135,7 +136,7 @@ const {data: boardSeats} = await useAsyncData('announcement-board-members', () =
 			operation: 'list',
 			query: {
 				filter: {status: {_in: ['published', 'archived']}},
-				fields: ['id', 'status', 'sort', 'title', 'icon', 'year', 'start', 'finish', 'person.first_name', 'person.last_name'],
+				fields: BOARD_SEAT_FIELDS,
 				sort: ['sort'],
 				limit: -1,
 			},
@@ -143,36 +144,11 @@ const {data: boardSeats} = await useAsyncData('announcement-board-members', () =
 	}).catch(() => [])
 );
 
-const OFFICER_RANK = {President: 0, 'Vice President': 1, Secretary: 2, Treasurer: 3};
-
-// Dates compare as YYYY-MM-DD strings; start/finish are date-only fields in Directus.
-const asOf = computed(() => (email.value?.date_sent || email.value?.date_created || new Date().toISOString()).slice(0, 10));
-
-// The board in office when this announcement went out: officers in rank order, then members.
-// An unsent draft previews against today's board. Outgoing terms can run past the day the new
-// board is seated, so when two boards overlap only the newest one (by its `year`) is shown. If no
-// seat covers the date (a gap between terms), fall back to the published board.
-const board = computed(() => {
-	const seats = boardSeats.value || [];
-	const inOffice = (s) => (!s.start || s.start <= asOf.value) && (!s.finish || s.finish >= asOf.value);
-	const cohort = (s) => s.year || s.start?.slice(0, 4) || '';
-	let picked = seats.filter(inOffice);
-	if (!picked.length) picked = seats.filter((s) => s.status === 'published');
-	const newest = picked.reduce((max, s) => (cohort(s) > max ? cohort(s) : max), '');
-	picked = picked.filter((s) => cohort(s) === newest);
-
-	return picked
-		.map((s) => ({
-			id: s.id,
-			name: [s.person?.first_name, s.person?.last_name].map((n) => n?.trim()).filter(Boolean).join(' '),
-			title: s.title || 'Board Member',
-			icon: s.icon?.trim() || '',
-			rank: OFFICER_RANK[s.title] ?? 99,
-			sort: s.sort ?? 0,
-		}))
-		.filter((m) => m.name)
-		.sort((a, b) => a.rank - b.rank || a.sort - b.sort);
-});
+// The board in office when this announcement went out (an unsent draft previews against
+// today's board). The send endpoint uses the same `boardAsOf`, so email and page match.
+const board = computed(() =>
+	boardAsOf(boardSeats.value, email.value?.date_sent || email.value?.date_created || new Date())
+);
 
 const president = computed(() => board.value.find((m) => m.title === 'President') || null);
 // Even though `email.value` might be initially undefined,

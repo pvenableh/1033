@@ -1,4 +1,7 @@
 import sgMail from '@sendgrid/mail';
+import {useDirectusAdmin, readItems, hasAdminAccess} from '~/server/utils/directus';
+import {checkBoardMembership} from '~/server/utils/approvalPermissions';
+import {boardAsOf, BOARD_SEAT_FIELDS} from '~/utils/boardAsOf';
 
 sgMail.setApiKey(process.env.SENDGRID_API_KEY);
 
@@ -37,8 +40,13 @@ sgMail.setApiKey(process.env.SENDGRID_API_KEY);
  * DIRECTUS FLOW SETUP
  * ============================================================================
  *
- * The Directus Flow stays the same — it calls:
+ * The Directus Flow calls:
  *   POST https://www.1033lenox.com/api/email/announcement
+ * and must send header `x-announcement-secret: <ANNOUNCEMENT_FLOW_SECRET>`.
+ * Without it only a signed-in admin or board member may send.
+ *
+ * Every message also gets `board` ([{name, title, icon}], officers first) and
+ * `president` ({name, title, icon} | null): the board in office on the send date.
  *
  * To send a welcome email:
  *   1. Create an announcement in Directus with:
@@ -206,10 +214,81 @@ function buildCcList(announcementData) {
 	return cc;
 }
 
+const ARCHIVE_BCC = 'huestudios.com@gmail.com';
+const normEmail = (e) => String(e || '').trim().toLowerCase();
+
+/**
+ * SendGrid rejects a message whose to/cc/bcc repeat an address (400: "each email
+ * address in the personalization block should be unique"), which happened whenever
+ * the board inbox was itself a recipient with cc_board on. Drop the repeats.
+ */
+function buildPersonalization(toEmail, cc) {
+	const seen = new Set([normEmail(toEmail)]);
+	const keep = (list) =>
+		list.filter(({email}) => {
+			const key = normEmail(email);
+			if (!key || seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		});
+
+	const personalization = {to: [{email: toEmail}]};
+	const ccKept = keep(cc);
+	if (ccKept.length) personalization.cc = ccKept;
+	const bccKept = keep([{email: ARCHIVE_BCC}]);
+	if (bccKept.length) personalization.bcc = bccKept;
+	return personalization;
+}
+
+/**
+ * Who may send: a signed-in admin or active board member (the admin announcement
+ * pages), or the Directus Flow when ANNOUNCEMENT_FLOW_SECRET is set and the request
+ * carries it in `x-announcement-secret`. Before this check the endpoint would send
+ * any content to any address for anyone who POSTed to it.
+ */
+async function assertCanSend(event) {
+	const secret = process.env.ANNOUNCEMENT_FLOW_SECRET;
+	if (secret && getHeader(event, 'x-announcement-secret') === secret) return;
+
+	const session = await getUserSession(event);
+	if (!session?.user) {
+		throw createError({statusCode: 401, statusMessage: 'Unauthorized', message: 'Sign in to send announcements'});
+	}
+	if (hasAdminAccess(session) || (await checkBoardMembership(session))) return;
+	throw createError({statusCode: 403, statusMessage: 'Forbidden', message: 'Only board members can send announcements'});
+}
+
+/**
+ * The board in office today, for the template's signature. Same rule as the
+ * announcement's web page (`utils/boardAsOf.ts`). A lookup failure sends without it
+ * rather than blocking the announcement.
+ */
+async function loadBoard() {
+	try {
+		const seats = await useDirectusAdmin().request(
+			readItems('board_member', {fields: BOARD_SEAT_FIELDS, sort: ['sort'], limit: -1})
+		);
+		const board = boardAsOf(seats, new Date()).map(({name, title, icon}) => ({name, title, icon}));
+		return {board, president: board.find((m) => m.title === 'President') || null};
+	} catch (error) {
+		console.error('Board lookup failed; sending without board data:', error?.message || error);
+		return {board: [], president: null};
+	}
+}
+
 export default defineEventHandler(async (event) => {
+	await assertCanSend(event);
+
 	const body = await readBody(event);
-	const recipients = body.data.recipients;
-	const announcementData = body.data.data;
+	const announcementData = body?.data?.data;
+	const recipients = body?.data?.recipients;
+	if (!announcementData || !Array.isArray(recipients)) {
+		throw createError({
+			statusCode: 400,
+			statusMessage: 'Bad Request',
+			message: 'Expected { data: { data: announcement, recipients: [] } }',
+		});
+	}
 	const template = announcementData.template || 'Generic';
 
 	// Resolve SendGrid template ID:
@@ -218,13 +297,18 @@ export default defineEventHandler(async (event) => {
 	// 3. Default generic template
 	const templateId = announcementData.sendgrid_template_id || TEMPLATE_IDS[template] || DEFAULT_TEMPLATE_ID;
 
-	// Build CC list once (same for all recipients)
+	// Same for every recipient: CC list and the board signature.
 	const cc = buildCcList(announcementData);
+	const {board, president} = await loadBoard();
 
+	// One email per address, even if a person is linked twice or two people share an inbox.
+	const sentTo = new Set();
 	const messages = recipients
 		.map((element) => {
-			const person = element.people_id;
-			if (!person?.email) return null;
+			const person = element?.people_id;
+			const key = normEmail(person?.email);
+			if (!key || sentTo.has(key)) return null;
+			sentTo.add(key);
 
 			// Extract unit data
 			const unitRaw = person.unit?.[0]?.units_id;
@@ -236,20 +320,16 @@ export default defineEventHandler(async (event) => {
 				pets: unitRaw?.pets ?? [],
 			};
 
-			// Build template-specific dynamic data
-			const dynamicTemplateData = buildTemplateData(template, announcementData, person, unitData);
-
-			// Build personalizations with optional CC
-			const personalizations = {
-				to: [{email: person.email}],
-				bcc: [{email: 'huestudios.com@gmail.com'}],
+			// Template-specific data, plus the board for the signature. Templates render
+			// {{#each board}}{{name}} {{icon}} {{title}}{{/each}} and {{president.name}}.
+			const dynamicTemplateData = {
+				...buildTemplateData(template, announcementData, person, unitData),
+				board,
+				president,
 			};
-			if (cc.length > 0) {
-				personalizations.cc = cc;
-			}
 
 			return {
-				personalizations: [personalizations],
+				personalizations: [buildPersonalization(person.email.trim(), cc)],
 				from: {
 					email: 'mail@1033lenox.com',
 					name: '1033 Lenox',
@@ -262,7 +342,7 @@ export default defineEventHandler(async (event) => {
 				dynamicTemplateData,
 				custom_args: {
 					announcement_id: String(announcementData.id),
-					recipient_email: person.email,
+					recipient_email: person.email.trim(),
 					template_type: template,
 				},
 				categories: ['1033 Lenox', template === 'Welcome' ? 'welcome' : 'announcements'],
@@ -271,19 +351,37 @@ export default defineEventHandler(async (event) => {
 		.filter(Boolean);
 
 	if (messages.length === 0) {
-		return {success: false, message: 'No valid recipients with email addresses'};
+		return {success: false, message: 'No valid recipients with email addresses', sent: 0, failed: []};
 	}
 
-	try {
-		await sgMail.send(messages);
-		return {
-			success: true,
-			message: `${messages.length} email(s) sent successfully`,
-			template_used: templateId,
-			template_type: template,
-		};
-	} catch (error) {
-		console.error('SendGrid Error:', error.response?.body || error.message);
-		return {success: false, message: error.message};
-	}
+	// Send each message on its own and report every outcome. `sgMail.send(array)` rejects
+	// as a whole when one message fails even though the others went out, so the caller
+	// saw a failure, left the announcement unsent, and a retry emailed everyone again.
+	const results = await Promise.allSettled(messages.map((m) => sgMail.send(m)));
+	const failed = results
+		.map((r, i) =>
+			r.status === 'rejected'
+				? {
+						email: messages[i].personalizations[0].to[0].email,
+						error: r.reason?.response?.body?.errors?.[0]?.message || r.reason?.message || 'Send failed',
+					}
+				: null
+		)
+		.filter(Boolean);
+	const sent = messages.length - failed.length;
+	if (failed.length) console.error('SendGrid failures:', failed);
+
+	return {
+		// Some mail went out: the caller marks the announcement sent, so a retry can't
+		// email those people twice. `failed` lists who needs a follow-up.
+		success: sent > 0,
+		message: failed.length
+			? `${sent} of ${messages.length} email(s) sent; ${failed.length} failed`
+			: `${sent} email(s) sent successfully`,
+		sent,
+		failed,
+		template_used: templateId,
+		template_type: template,
+		board_size: board.length,
+	};
 });
