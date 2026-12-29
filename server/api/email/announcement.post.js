@@ -2,6 +2,7 @@ import sgMail from '@sendgrid/mail';
 import {useDirectusAdmin, readItems, hasAdminAccess} from '~/server/utils/directus';
 import {checkBoardMembership} from '~/server/utils/approvalPermissions';
 import {boardAsOf, BOARD_SEAT_FIELDS} from '~/utils/boardAsOf';
+import {loadAnnouncementAttachments} from '~/server/utils/announcementAttachments';
 
 sgMail.setApiKey(process.env.SENDGRID_API_KEY);
 
@@ -35,6 +36,14 @@ sgMail.setApiKey(process.env.SENDGRID_API_KEY);
  *
  * cc_board (boolean)      — CCs lenoxplazaboard@gmail.com
  * cc_management (boolean) — CCs valentin@vteconsultingllc.com, office@vteconsultingllc.com
+ *
+ * ============================================================================
+ * ATTACHMENTS
+ * ============================================================================
+ *
+ * Files in the announcement's `attachments` field are attached to every message.
+ * The endpoint reads them from Directus by `data.data.id`, so the Flow does not
+ * need to send them. 20 MB total; a file that can't be read stops the whole send.
  *
  * ============================================================================
  * DIRECTUS FLOW SETUP
@@ -300,6 +309,10 @@ export default defineEventHandler(async (event) => {
 	// Same for every recipient: CC list and the board signature.
 	const cc = buildCcList(announcementData);
 	const {board, president} = await loadBoard();
+	const attachments = await loadAnnouncementAttachments(
+		announcementData.id,
+		body.data.attachments ?? announcementData.attachments
+	);
 
 	// One email per address, even if a person is linked twice or two people share an inbox.
 	const sentTo = new Set();
@@ -336,6 +349,7 @@ export default defineEventHandler(async (event) => {
 					name: '1033 Lenox',
 				},
 				template_id: templateId,
+				...(attachments.length && {attachments}),
 				replyTo: {
 					email: 'lenoxplazaboard@gmail.com',
 					name: '1033 Lenox',
@@ -383,6 +397,7 @@ export default defineEventHandler(async (event) => {
 		failed,
 		template_used: templateId,
 		template_type: template,
+		attachment_count: attachments.length,
 		board_size: board.length,
 	};
 });

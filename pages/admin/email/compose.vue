@@ -73,6 +73,9 @@ interface AttachmentInfo {
   size: number;
 }
 const selectedAttachments = ref<AttachmentInfo[]>([]);
+// Files taken off on this page. Saving deletes only these, so a draft whose
+// attachments failed to load keeps them.
+const removedAttachmentIds = new Set<string>();
 const showAttachmentBrowser = ref(false);
 const attachmentFiles = ref<DirectusFile[]>([]);
 const attachmentFolders = ref<DirectusFolder[]>([]);
@@ -159,12 +162,23 @@ async function fetchAnnouncement() {
         operation: 'get',
         id: announcementId.value,
         query: {
-          fields: ['*'],
+          fields: [
+            '*',
+            'attachments.directus_files_id.id',
+            'attachments.directus_files_id.title',
+            'attachments.directus_files_id.filename_download',
+            'attachments.directus_files_id.type',
+            'attachments.directus_files_id.filesize',
+          ],
         },
       },
     });
 
     if (response) {
+      selectedAttachments.value = ((response.attachments || []) as any[])
+        .map((row) => row?.directus_files_id)
+        .filter((file) => file?.id)
+        .map(toAttachment);
       form.title = response.title || '';
       form.subtitle = response.subtitle || '';
       form.content = response.content || '';
@@ -214,6 +228,45 @@ async function fetchPeople() {
   }
 }
 
+function toAttachment(file: any): AttachmentInfo {
+  return {
+    id: file.id,
+    filename: file.filename_download || file.title || 'attachment',
+    type: file.type || 'application/octet-stream',
+    size: Number(file.filesize || 0),
+  };
+}
+
+// Changes to the `attachments` relation, or nothing if it already matches.
+async function attachmentChanges(id?: string) {
+  const rows = id
+    ? await $fetch<{ id: number; directus_files_id: string }[]>('/api/directus/items', {
+        method: 'POST',
+        body: {
+          collection: 'announcements_files',
+          operation: 'list',
+          query: {
+            fields: ['id', 'directus_files_id'],
+            filter: { announcements_id: { _eq: id } },
+            limit: -1,
+          },
+        },
+      })
+    : [];
+
+  const selected = new Set(selectedAttachments.value.map((a) => a.id));
+  const saved = new Set(rows.map((row) => row.directus_files_id));
+  const create = [...selected]
+    .filter((fileId) => !saved.has(fileId))
+    .map((fileId) => ({ directus_files_id: fileId }));
+  const remove = rows
+    .filter((row) => removedAttachmentIds.has(row.directus_files_id) && !selected.has(row.directus_files_id))
+    .map((row) => row.id);
+
+  if (!create.length && !remove.length) return {};
+  return { attachments: { create, update: [], delete: remove } };
+}
+
 // Save announcement (draft or update)
 async function saveAnnouncement(status: 'draft' | 'sent' = 'draft') {
   if (!form.title) {
@@ -233,6 +286,7 @@ async function saveAnnouncement(status: 'draft' | 'sent' = 'draft') {
       closing: form.closing,
       status,
       url: form.url,
+      ...(await attachmentChanges(announcementId.value)),
     };
 
     let result: Announcement;
@@ -571,18 +625,14 @@ function selectAttachmentFile(file: DirectusFile) {
     return;
   }
 
-  selectedAttachments.value.push({
-    id: file.id,
-    filename: file.filename_download || file.title || 'attachment',
-    type: file.type || 'application/octet-stream',
-    size: file.filesize || 0,
-  });
+  selectedAttachments.value.push(toAttachment(file));
 
   showAttachmentBrowser.value = false;
   toast.add({ title: 'Attached', description: 'File added to attachments', color: 'green' });
 }
 
 function removeAttachment(id: string) {
+  removedAttachmentIds.add(id);
   selectedAttachments.value = selectedAttachments.value.filter(a => a.id !== id);
 }
 
